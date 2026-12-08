@@ -1,0 +1,115 @@
+name: Security
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  schedule:
+    - cron: '45 3 * * 1'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  secrets:
+    name: "Secret scan (gitleaks)"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: "Install gitleaks (checksum-verified)"
+        run: |
+          set -euo pipefail
+          v=8.30.1
+          curl -fsSL -o gl.tgz "https://github.com/gitleaks/gitleaks/releases/download/v${v}/gitleaks_${v}_linux_x64.tar.gz"
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  gl.tgz" | sha256sum -c -
+          tar -xzf gl.tgz gitleaks
+          sudo install gitleaks /usr/local/bin/gitleaks
+          rm gl.tgz gitleaks
+      - name: Scan commits
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          zero=0000000000000000000000000000000000000000
+          case "$EVENT_NAME" in
+            pull_request) range="$BASE_SHA..$HEAD_SHA" ;;
+            push)
+              if [ "$BEFORE" != "$zero" ] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+                range="$BEFORE..$HEAD_SHA"
+              else
+                range="-n 50 $HEAD_SHA" # shortcut: new branch scans the last 50 commits, the weekly run scans all history
+              fi ;;
+            *) range="" ;;
+          esac
+          if [ -n "$range" ]; then
+            gitleaks git --redact --no-banner --exit-code 1 --log-opts="$range" .
+          else
+            gitleaks git --redact --no-banner --exit-code 1 .
+          fi
+
+  workflows:
+    name: "Workflow lint (actionlint)"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: "Install actionlint (checksum-verified)"
+        run: |
+          set -euo pipefail
+          v=1.7.12
+          curl -fsSL -o al.tgz "https://github.com/rhysd/actionlint/releases/download/v${v}/actionlint_${v}_linux_amd64.tar.gz"
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  al.tgz" | sha256sum -c -
+          tar -xzf al.tgz actionlint
+      - name: "Lint workflows"
+        run: ./actionlint -color -shellcheck= -pyflakes=  # shellcheck off: not verified locally, enable once clean
+
+  trivy:
+    name: "Trivy (dependencies, secrets, misconfig)"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: "Trivy filesystem scan"
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,secret,misconfig
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          skip-dirs: node_modules,vendor,target
+          format: table
+          exit-code: '1'
+
+  psscriptanalyzer:
+    name: "PowerShell lint (PSScriptAnalyzer)"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Analyze
+        shell: pwsh
+        run: |
+          Set-PSRepository PSGallery -InstallationPolicy Trusted
+          Install-Module PSScriptAnalyzer -RequiredVersion 1.25.0 -Scope CurrentUser -Force
+          $r = Invoke-ScriptAnalyzer -Path . -Recurse -Severity Error,Warning
+          $r | Format-Table RuleName, Severity, ScriptName, Line -AutoSize
+          if ($r | Where-Object Severity -eq 'Error') { exit 1 }

@@ -1,0 +1,33 @@
+#!/bin/sh
+# Pre-push guard. Blocks a push that adds secrets or tracks secret-bearing files. Same check CI runs.
+# Enable once per clone:  git config core.hooksPath .githooks
+# Needs gitleaks:         brew install gitleaks
+# Bypass (emergency, say why in the PR): git push --no-verify
+zero=0000000000000000000000000000000000000000
+
+if ! command -v gitleaks >/dev/null 2>&1; then
+  echo "pre-push: gitleaks is not installed (brew install gitleaks). Push blocked." >&2
+  exit 1
+fi
+
+bad=$(git ls-files | grep -E '(^|/)(\.env(\..*)?|credentials\.json|[^/]*\.(pem|key|p12|jks|keystore))$' | grep -vE '\.(example|sample|dist)$' || true)
+if [ -n "$bad" ]; then
+  echo "pre-push: secret-bearing files are tracked:" >&2
+  echo "$bad" | sed 's/^/    - /' >&2
+  echo "  Untrack with: git rm --cached <file>, and list it in .gitignore." >&2
+  exit 1
+fi
+
+while read -r local_ref local_sha remote_ref remote_sha; do
+  [ "$local_sha" = "$zero" ] && continue # branch deletion
+  if [ "$remote_sha" = "$zero" ]; then
+    range="$local_sha --not --remotes"
+  else
+    range="$remote_sha..$local_sha"
+  fi
+  gitleaks git --redact --no-banner --exit-code 1 --log-opts="$range" . || {
+    echo "pre-push: gitleaks found a secret in $local_ref. Push blocked." >&2
+    exit 1
+  }
+done
+exit 0
